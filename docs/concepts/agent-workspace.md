@@ -85,6 +85,7 @@ These are the standard files OpenClaw expects inside the workspace:
 - `TOOLS.md`
   - Notes about your local tools and conventions.
   - Does not control tool availability; it is only guidance.
+  - **App name aliases (macOS):** if you say "open Word" but the app is listed as "Microsoft Word", add a mapping in TOOLS.md (e.g. "Word → Microsoft Word") so the agent uses the exact name for `open -a` or Peekaboo.
 
 - `HEARTBEAT.md`
   - Optional tiny checklist for heartbeat runs.

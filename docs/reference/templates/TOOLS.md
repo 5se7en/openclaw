@@ -18,6 +18,7 @@ Things like:
 - Preferred voices for TTS
 - Speaker/room names
 - Device nicknames
+- **App name aliases (macOS)** — when you say "open Word" or "open Office", the system needs the exact app name (e.g. `Microsoft Word`). List shortcuts here so the agent uses the right name for `open -a` or `peekaboo app launch`.
 - Anything environment-specific
 
 ## Examples
@@ -36,6 +37,16 @@ Things like:
 
 - Preferred voice: "Nova" (warm, slightly British)
 - Default speaker: Kitchen HomePod
+
+### App name aliases (macOS)
+
+When opening apps via `open -a` or Peekaboo, use the **exact** name as shown in Finder or `ls /Applications`. If the user says a shortcut, resolve it with this table:
+
+- Word / Office → **Microsoft Word** (or the exact name from your Mac)
+- Excel → **Microsoft Excel**
+- (add others as you find them)
+
+To find the exact name: `ls /Applications | grep -i microsoft` or `peekaboo list apps --json` (if Peekaboo is installed).
 ```
 
 ## Why Separate?
