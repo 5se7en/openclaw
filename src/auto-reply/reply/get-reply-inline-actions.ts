@@ -2,11 +2,17 @@ import { collectTextContentBlocks } from "../../agents/content-blocks.js";
 import { createOpenClawTools } from "../../agents/openclaw-tools.js";
 import type { SkillCommandSpec } from "../../agents/skills.js";
 import { applyOwnerOnlyToolPolicy } from "../../agents/tool-policy.js";
+import {
+  isTurnTraceEnabled,
+  isTurnTraceIoEnabled,
+  TURN_TRACE_PREFIX,
+} from "../../agents/turn-trace.js";
 import { getChannelDock } from "../../channels/dock.js";
 import type { OpenClawConfig } from "../../config/config.js";
 import type { SessionEntry } from "../../config/sessions.js";
 import { logVerbose } from "../../globals.js";
 import { generateSecureToken } from "../../infra/secure-random.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { resolveGatewayMessageChannel } from "../../utils/message-channel.js";
 import {
   listReservedChatSlashCommandNames,
@@ -42,6 +48,8 @@ const builtinSlashCommands = (() => {
     "queue",
   ]);
 })();
+
+const turnTraceLog = createSubsystemLogger("agent/turn-trace");
 
 function resolveSlashCommandName(commandBodyNormalized: string): string | null {
   const trimmed = commandBodyNormalized.trim();
@@ -183,6 +191,14 @@ export async function handleInlineActions(params: {
         })
       : null;
   if (skillInvocation) {
+    if (isTurnTraceEnabled()) {
+      const base = `${TURN_TRACE_PREFIX}技能被调用 命令=${skillInvocation.command.name} 技能=${skillInvocation.command.skillName}`;
+      if (isTurnTraceIoEnabled()) {
+        turnTraceLog.info(base, { args: (skillInvocation.args ?? "").slice(0, 48_000) });
+      } else {
+        turnTraceLog.info(base);
+      }
+    }
     if (!command.isAuthorizedSender) {
       logVerbose(
         `Ignoring /${skillInvocation.command.name} from unauthorized sender: ${command.senderId || "<unknown>"}`,

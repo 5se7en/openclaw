@@ -1,5 +1,6 @@
 import type { AgentEvent } from "@mariozechner/pi-agent-core";
 import { emitAgentEvent } from "../infra/agent-events.js";
+import { createSubsystemLogger } from "../logging/subsystem.js";
 import { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
 import type { PluginHookAfterToolCallEvent } from "../plugins/types.js";
 import { normalizeTextForComparison } from "./pi-embedded-helpers.js";
@@ -21,6 +22,13 @@ import { inferToolMetaFromArgs } from "./pi-embedded-utils.js";
 import { consumeAdjustedParamsForToolCall } from "./pi-tools.before-tool-call.js";
 import { buildToolMutationState, isSameToolMutationAction } from "./tool-mutation.js";
 import { normalizeToolName } from "./tool-policy.js";
+import {
+  isTurnTraceEnabled,
+  isTurnTraceIoEnabled,
+  safeJson,
+  TURN_TRACE_PREFIX,
+  truncateForLog,
+} from "./turn-trace.js";
 
 type ToolStartRecord = {
   startTime: number;
@@ -29,6 +37,7 @@ type ToolStartRecord = {
 
 /** Track tool execution start data for after_tool_call hook. */
 const toolStartData = new Map<string, ToolStartRecord>();
+const traceLog = createSubsystemLogger("agent/turn-trace");
 
 function buildToolStartKey(runId: string, toolCallId: string): string {
   return `${runId}:${toolCallId}`;
@@ -218,6 +227,26 @@ export async function handleToolExecutionStart(
   ctx.log.debug(
     `embedded run tool start: runId=${ctx.params.runId} tool=${toolName} toolCallId=${toolCallId}`,
   );
+  if (isTurnTraceEnabled()) {
+    if (isTurnTraceIoEnabled()) {
+      traceLog.info(
+        `${TURN_TRACE_PREFIX}工具调用开始 runId=${ctx.params.runId} sessionId=${ctx.params.sessionId ?? ""} 工具=${toolName} toolCallId=${toolCallId} 摘要=${meta ?? ""}`.trim(),
+        {
+          runId: ctx.params.runId,
+          sessionId: ctx.params.sessionId,
+          sessionKey: ctx.params.sessionKey,
+          toolName,
+          toolCallId,
+          meta,
+          args: truncateForLog(safeJson(args, 48_000), 48_000),
+        },
+      );
+    } else {
+      traceLog.info(
+        `${TURN_TRACE_PREFIX}工具调用开始 runId=${ctx.params.runId} sessionId=${ctx.params.sessionId ?? ""} 工具=${toolName} toolCallId=${toolCallId} 摘要=${meta ?? ""}`.trim(),
+      );
+    }
+  }
 
   const shouldEmitToolEvents = ctx.shouldEmitToolResult();
   emitAgentEvent({
@@ -426,6 +455,34 @@ export async function handleToolExecutionEnd(
   ctx.log.debug(
     `embedded run tool end: runId=${ctx.params.runId} tool=${toolName} toolCallId=${toolCallId}`,
   );
+  if (isTurnTraceEnabled()) {
+    const durationMs = startData?.startTime != null ? Date.now() - startData.startTime : undefined;
+    const toolErrorText = isToolError ? extractToolErrorMessage(sanitizedResult) : undefined;
+    const errorSuffix = toolErrorText ? ` 错误=${truncateForLog(toolErrorText, 500)}` : "";
+    if (isTurnTraceIoEnabled()) {
+      traceLog.info(
+        `${TURN_TRACE_PREFIX}工具调用结束 runId=${ctx.params.runId} sessionId=${ctx.params.sessionId ?? ""} 工具=${toolName} toolCallId=${toolCallId}` +
+          `${typeof durationMs === "number" ? ` 耗时=${durationMs}ms` : ""} 是否错误=${isToolError}${errorSuffix} 摘要=${meta ?? ""}`.trim(),
+        {
+          runId: ctx.params.runId,
+          sessionId: ctx.params.sessionId,
+          sessionKey: ctx.params.sessionKey,
+          toolName,
+          toolCallId,
+          meta,
+          durationMs,
+          isError: isToolError,
+          args: truncateForLog(safeJson(afterToolCallArgs, 48_000), 48_000),
+          result: truncateForLog(safeJson(sanitizedResult, 48_000), 48_000),
+        },
+      );
+    } else {
+      traceLog.info(
+        `${TURN_TRACE_PREFIX}工具调用结束 runId=${ctx.params.runId} sessionId=${ctx.params.sessionId ?? ""} 工具=${toolName} toolCallId=${toolCallId}` +
+          `${typeof durationMs === "number" ? ` 耗时=${durationMs}ms` : ""} 是否错误=${isToolError}${errorSuffix} 摘要=${meta ?? ""}`.trim(),
+      );
+    }
+  }
 
   emitToolResultOutput({ ctx, toolName, meta, isToolError, result, sanitizedResult });
 

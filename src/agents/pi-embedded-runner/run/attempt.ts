@@ -87,6 +87,13 @@ import { sanitizeToolCallIdsForCloudCodeAssist } from "../../tool-call-id.js";
 import { resolveEffectiveToolFsWorkspaceOnly } from "../../tool-fs-policy.js";
 import { normalizeToolName } from "../../tool-policy.js";
 import { resolveTranscriptPolicy } from "../../transcript-policy.js";
+import {
+  isTurnTraceEnabled,
+  isTurnTraceIoEnabled,
+  safeJson,
+  TURN_TRACE_PREFIX,
+  truncateForLog,
+} from "../../turn-trace.js";
 import { DEFAULT_BOOTSTRAP_FILENAME } from "../../workspace.js";
 import { isRunnerAbortError } from "../abort.js";
 import { appendCacheTtlTimestamp, isCacheTtlEligibleProvider } from "../cache-ttl.js";
@@ -683,6 +690,12 @@ function summarizeSessionContext(messages: AgentMessage[]): {
 export async function runEmbeddedAttempt(
   params: EmbeddedRunAttemptParams,
 ): Promise<EmbeddedRunAttemptResult> {
+  const turnTraceEnabled = isTurnTraceEnabled();
+  const turnTraceIoEnabled = isTurnTraceIoEnabled();
+  let llmCallCount = 0;
+  const llmCalls: EmbeddedRunAttemptResult["llmCalls"] = [];
+  let skillsUsed: EmbeddedRunAttemptResult["skillsUsed"] = [];
+
   const resolvedWorkspace = resolveUserPath(params.workspaceDir);
   const prevCwd = process.cwd();
   const runAbortController = new AbortController();
@@ -731,6 +744,31 @@ export async function runEmbeddedAttempt(
       config: params.config,
       workspaceDir: effectiveWorkspace,
     });
+    skillsUsed =
+      params.skillsSnapshot?.skills?.map((skill) => ({
+        name: skill.name,
+        primaryEnv: skill.primaryEnv,
+      })) ?? [];
+    if (turnTraceEnabled) {
+      const skillNames = skillsUsed.map((s) => s.name).join(",") || "无";
+      log.info(
+        `${TURN_TRACE_PREFIX}技能已加载 runId=${params.runId} sessionId=${params.sessionId} 技能数=${skillsUsed.length} 技能=${skillNames}`,
+        turnTraceIoEnabled
+          ? {
+              runId: params.runId,
+              sessionId: params.sessionId,
+              sessionKey: params.sessionKey,
+              skillsUsed,
+              skillsPrompt: truncateForLog(skillsPrompt ?? "", 24_000),
+            }
+          : {
+              runId: params.runId,
+              sessionId: params.sessionId,
+              sessionKey: params.sessionKey,
+              skillsUsed,
+            },
+      );
+    }
 
     const sessionLabel = params.sessionKey ?? params.sessionId;
     const { bootstrapFiles: hookAdjustedBootstrapFiles, contextFiles } =
@@ -1303,6 +1341,120 @@ export async function runEmbeddedAttempt(
         );
       }
 
+      // ---------------------------------------------------------------------
+      // Turn trace: LLM call counting + optional full I/O logging.
+      // This wrapper sits late in the chain so it observes sanitized payloads.
+      // ---------------------------------------------------------------------
+      if (turnTraceEnabled) {
+        const inner = activeSession.agent.streamFn;
+        activeSession.agent.streamFn = (model, context, options) => {
+          llmCallCount += 1;
+          const index = llmCallCount;
+          const startedAt = Date.now();
+          const callRecord = {
+            index,
+            provider: params.provider,
+            model: params.modelId,
+            startedAt,
+          } as NonNullable<EmbeddedRunAttemptResult["llmCalls"]>[number];
+          if (llmCalls) {
+            llmCalls.push(callRecord);
+          }
+
+          const inputMessages = (() => {
+            const ctx = context as unknown as { messages?: unknown };
+            return Array.isArray(ctx?.messages) ? ctx.messages : undefined;
+          })();
+          const inputMsgCount = inputMessages?.length;
+          if (turnTraceIoEnabled) {
+            callRecord.input = {
+              model: {
+                provider: (model as { provider?: unknown }).provider,
+                id: (model as { id?: unknown }).id,
+                api: (model as { api?: unknown }).api,
+              },
+              messages: inputMessages,
+            };
+            log.info(
+              `${TURN_TRACE_PREFIX}大模型调用开始 runId=${params.runId} sessionId=${params.sessionId} 第${index}次 模型=${params.provider}/${params.modelId}`,
+              {
+                runId: params.runId,
+                sessionId: params.sessionId,
+                sessionKey: params.sessionKey,
+                index,
+                provider: params.provider,
+                model: params.modelId,
+                input: safeJson(callRecord.input, 48_000),
+              },
+            );
+          } else {
+            log.info(
+              `${TURN_TRACE_PREFIX}大模型调用开始 runId=${params.runId} sessionId=${params.sessionId} 第${index}次 模型=${params.provider}/${params.modelId}` +
+                (typeof inputMsgCount === "number" ? ` 输入消息数=${inputMsgCount}` : ""),
+            );
+          }
+
+          const wrapStream = (stream: ReturnType<typeof inner>) => {
+            if (!stream || typeof stream !== "object") {
+              return stream;
+            }
+            const withResult = stream as unknown as { result?: () => Promise<unknown> };
+            if (typeof withResult.result !== "function") {
+              return stream;
+            }
+            const original = withResult.result.bind(stream);
+            withResult.result = async () => {
+              try {
+                const out = await original();
+                callRecord.durationMs = Date.now() - startedAt;
+                if (turnTraceIoEnabled) {
+                  callRecord.output = out;
+                  log.info(
+                    `${TURN_TRACE_PREFIX}大模型调用结束 runId=${params.runId} sessionId=${params.sessionId} 第${index}次 耗时=${callRecord.durationMs}ms`,
+                    {
+                      runId: params.runId,
+                      sessionId: params.sessionId,
+                      sessionKey: params.sessionKey,
+                      index,
+                      durationMs: callRecord.durationMs,
+                      output: safeJson(out, 48_000),
+                    },
+                  );
+                } else {
+                  const outLen =
+                    typeof out === "string"
+                      ? out.length
+                      : out != null && typeof out === "object"
+                        ? JSON.stringify(out).length
+                        : 0;
+                  log.info(
+                    `${TURN_TRACE_PREFIX}大模型调用结束 runId=${params.runId} sessionId=${params.sessionId} 第${index}次 耗时=${callRecord.durationMs}ms` +
+                      (outLen > 0 ? ` 输出约${outLen}字符` : ""),
+                  );
+                }
+                return out;
+              } catch (err) {
+                callRecord.durationMs = Date.now() - startedAt;
+                callRecord.error = describeUnknownError(err);
+                log.warn(
+                  `${TURN_TRACE_PREFIX}大模型调用异常 runId=${params.runId} sessionId=${params.sessionId} 第${index}次 耗时=${callRecord.durationMs}ms 错误=${callRecord.error}`,
+                );
+                throw err;
+              }
+            };
+            return stream;
+          };
+
+          const maybeStream = inner(model, context, options);
+          if (maybeStream && typeof maybeStream === "object" && "then" in maybeStream) {
+            return Promise.resolve(maybeStream).then((stream) =>
+              wrapStream(stream as never),
+            ) as never;
+          }
+          return wrapStream(maybeStream as never);
+        };
+      }
+
       try {
         const prior = await sanitizeSessionHistory({
           messages: activeSession.messages,
@@ -1873,6 +2025,9 @@ export async function runEmbeddedAttempt(
         timedOutDuringCompaction,
         promptError,
         sessionIdUsed,
+        llmCallCount: turnTraceEnabled ? llmCallCount : undefined,
+        llmCalls: turnTraceEnabled && turnTraceIoEnabled ? llmCalls : undefined,
+        skillsUsed: turnTraceEnabled ? skillsUsed : undefined,
         bootstrapPromptWarningSignaturesSeen: bootstrapPromptWarning.warningSignaturesSeen,
         bootstrapPromptWarningSignature: bootstrapPromptWarning.signature,
         systemPromptReport,

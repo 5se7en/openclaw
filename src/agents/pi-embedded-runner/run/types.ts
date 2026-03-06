@@ -30,6 +30,18 @@ export type EmbeddedRunAttemptResult = {
   timedOutDuringCompaction: boolean;
   promptError: unknown;
   sessionIdUsed: string;
+  llmCallCount?: number;
+  llmCalls?: Array<{
+    index: number;
+    provider?: string;
+    model?: string;
+    startedAt: number;
+    durationMs?: number;
+    error?: string;
+    input?: unknown;
+    output?: unknown;
+  }>;
+  skillsUsed?: Array<{ name: string; primaryEnv?: string }>;
   bootstrapPromptWarningSignaturesSeen?: string[];
   bootstrapPromptWarningSignature?: string;
   systemPromptReport?: SessionSystemPromptReport;

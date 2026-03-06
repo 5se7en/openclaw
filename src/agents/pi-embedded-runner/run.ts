@@ -48,6 +48,7 @@ import {
   pickFallbackThinkingLevel,
   type FailoverReason,
 } from "../pi-embedded-helpers.js";
+import { logTurnTraceSummary } from "../turn-trace.js";
 import { derivePromptTokens, normalizeUsage, type UsageLike } from "../usage.js";
 import { redactRunIdentifier, resolveRunWorkspaceDir } from "../workspace-run.js";
 import { compactEmbeddedPiSessionDirect } from "./compact.js";
@@ -259,6 +260,27 @@ export async function runEmbeddedPiAgent(
   return enqueueSession(() =>
     enqueueGlobal(async () => {
       const started = Date.now();
+      const emitTurnDone = (args: {
+        ok: boolean;
+        provider?: string;
+        model?: string;
+        llmCalls?: number;
+        tools?: number;
+        skills?: number;
+      }) => {
+        logTurnTraceSummary({
+          runId: params.runId,
+          sessionId: params.sessionId,
+          sessionKey: params.sessionKey,
+          provider: args.provider,
+          model: args.model,
+          llmCalls: args.llmCalls ?? 0,
+          tools: args.tools ?? 0,
+          skills: args.skills ?? 0,
+          ok: args.ok,
+          durationMs: Date.now() - started,
+        });
+      };
       const workspaceResolution = resolveRunWorkspaceDir({
         workspaceDir: params.workspaceDir,
         sessionKey: params.sessionKey,
@@ -741,6 +763,10 @@ export async function runEmbeddedPiAgent(
         let authRetryPending = false;
         // Hoisted so the retry-limit error path can use the most recent API total.
         let lastTurnTotal: number | undefined;
+        // 跨多次 attempt 累计（重试/compaction 时只取最后一次会导致大模型调用=0）
+        let totalLlmCalls = 0;
+        let totalToolCalls = 0;
+        let lastSkillsCount = 0;
         while (true) {
           if (runLoopIterations >= MAX_RUN_LOOP_ITERATIONS) {
             const message =
@@ -751,6 +777,14 @@ export async function runEmbeddedPiAgent(
                 `provider=${provider}/${modelId} attempts=${runLoopIterations} ` +
                 `maxAttempts=${MAX_RUN_LOOP_ITERATIONS}`,
             );
+            emitTurnDone({
+              ok: false,
+              provider,
+              model: modelId,
+              llmCalls: totalLlmCalls,
+              tools: totalToolCalls,
+              skills: lastSkillsCount,
+            });
             return {
               payloads: [
                 {
@@ -856,6 +890,11 @@ export async function runEmbeddedPiAgent(
             sessionIdUsed,
             lastAssistant,
           } = attempt;
+          totalLlmCalls += attempt.llmCallCount ?? 0;
+          totalToolCalls += attempt.toolMetas.length;
+          if (attempt.skillsUsed != null) {
+            lastSkillsCount = attempt.skillsUsed.length;
+          }
           bootstrapPromptWarningSignaturesSeen =
             attempt.bootstrapPromptWarningSignaturesSeen ??
             (attempt.bootstrapPromptWarningSignature
@@ -1053,6 +1092,14 @@ export async function runEmbeddedPiAgent(
               );
             }
             const kind = isCompactionFailure ? "compaction_failure" : "context_overflow";
+            emitTurnDone({
+              ok: false,
+              provider,
+              model: modelId,
+              llmCalls: totalLlmCalls,
+              tools: totalToolCalls,
+              skills: lastSkillsCount,
+            });
             return {
               payloads: [
                 {
@@ -1087,6 +1134,14 @@ export async function runEmbeddedPiAgent(
             }
             // Handle role ordering errors with a user-friendly message
             if (/incorrect role information|roles must alternate/i.test(errorText)) {
+              emitTurnDone({
+                ok: false,
+                provider,
+                model: modelId,
+                llmCalls: totalLlmCalls,
+                tools: totalToolCalls,
+                skills: lastSkillsCount,
+              });
               return {
                 payloads: [
                   {
@@ -1119,6 +1174,14 @@ export async function runEmbeddedPiAgent(
               const maxMbLabel =
                 typeof maxMb === "number" && Number.isFinite(maxMb) ? `${maxMb}` : null;
               const maxBytesHint = maxMbLabel ? ` (max ${maxMbLabel}MB)` : "";
+              emitTurnDone({
+                ok: false,
+                provider,
+                model: modelId,
+                llmCalls: totalLlmCalls,
+                tools: totalToolCalls,
+                skills: lastSkillsCount,
+              });
               return {
                 payloads: [
                   {
@@ -1342,6 +1405,14 @@ export async function runEmbeddedPiAgent(
           // Emit an explicit timeout error instead of silently completing, so
           // callers do not lose the turn as an orphaned user message.
           if (timedOut && !timedOutDuringCompaction && payloads.length === 0) {
+            emitTurnDone({
+              ok: false,
+              provider,
+              model: modelId,
+              llmCalls: totalLlmCalls,
+              tools: totalToolCalls,
+              skills: lastSkillsCount,
+            });
             return {
               payloads: [
                 {
@@ -1381,6 +1452,14 @@ export async function runEmbeddedPiAgent(
               agentDir: params.agentDir,
             });
           }
+          emitTurnDone({
+            ok: !aborted && !attempt.promptError,
+            provider,
+            model: modelId,
+            llmCalls: totalLlmCalls,
+            tools: totalToolCalls,
+            skills: lastSkillsCount,
+          });
           return {
             payloads: payloads.length ? payloads : undefined,
             meta: {
